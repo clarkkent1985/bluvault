@@ -8861,153 +8861,8 @@ function initOfflineDetection() {
 })();
 
 // Service Worker
-const SW_VERSION = 'bluvault-v5';
-const POSTER_CACHE = 'bluvault-posters-v1';
-const SHELL_CACHE  = 'bluvault-shell-v4';
-
 if ('serviceWorker' in navigator) {
-  const swCode = `
-const SW_VERSION  = '${SW_VERSION}';
-const POSTER_CACHE = '${POSTER_CACHE}';
-const SHELL_CACHE  = '${SHELL_CACHE}';
-
-// Install: cache the app shell (this page itself)
-self.addEventListener('install', e => {
-  e.waitUntil(
-    caches.open(SHELL_CACHE).then(c =>
-      c.add(new Request(self.location.href.replace(/\\/sw.*$/, ''), {cache: 'reload'}))
-    ).catch(() => {})
-  );
-  self.skipWaiting();
-});
-
-// Activate: clean old shell caches (keep poster cache!)
-self.addEventListener('activate', e => {
-  e.waitUntil(
-    caches.keys().then(keys =>
-      Promise.all(keys.filter(k =>
-        k.startsWith('bluvault-shell-') && k !== SHELL_CACHE
-      ).map(k => caches.delete(k)))
-    ).then(() => self.clients.claim())
-  );
-});
-
-// Fetch strategy:
-// - TMDB images → Poster cache (cache-first, persistent)
-// - App shell (this page) → Stale-while-revalidate
-// - Everything else → Network-first with cache fallback
-self.addEventListener('fetch', e => {
-  const url = e.request.url;
-
-  // TMDB poster images → cache-first, persistent
-  if (url.includes('image.tmdb.org') || url.includes('tmdb.org/t/p')) {
-    e.respondWith(
-      caches.open(POSTER_CACHE).then(cache =>
-        cache.match(e.request).then(cached => {
-          if (cached) return cached;
-          return fetch(e.request).then(resp => {
-            if (resp && resp.status === 200) {
-              cache.put(e.request, resp.clone());
-            }
-            return resp;
-          }).catch(() => cached || new Response('', {status: 404}));
-        })
-      )
-    );
-    return;
-  }
-
-  // Jellyfin images (NAS poszterek) → cache-first is
-  if (url.includes('/Items/') && url.includes('/Images/')) {
-    e.respondWith(
-      caches.open(POSTER_CACHE).then(cache =>
-        cache.match(e.request).then(cached => {
-          if (cached) return cached;
-          return fetch(e.request).then(resp => {
-            if (resp && resp.status === 200) cache.put(e.request, resp.clone());
-            return resp;
-          }).catch(() => cached || new Response('', {status: 503}));
-        })
-      )
-    );
-    return;
-  }
-
-  // App shell → stale-while-revalidate
-  if (e.request.mode === 'navigate' || url.endsWith('.html')) {
-    e.respondWith(
-      caches.open(SHELL_CACHE).then(cache =>
-        cache.match(e.request).then(cached => {
-          const networkFetch = fetch(e.request).then(resp => {
-            if (resp && resp.status === 200) cache.put(e.request, resp.clone());
-            return resp;
-          }).catch(() => null);
-          return cached || networkFetch;
-        })
-      )
-    );
-    return;
-  }
-
-  // Fonts & external assets → cache-first
-  if (url.includes('fonts.googleapis.com') || url.includes('fonts.gstatic.com')) {
-    e.respondWith(
-      caches.open(SHELL_CACHE).then(cache =>
-        cache.match(e.request).then(cached => cached || fetch(e.request).then(resp => {
-          if (resp && resp.status === 200) cache.put(e.request, resp.clone());
-          return resp;
-        }))
-      )
-    );
-    return;
-  }
-
-  // API calls (TMDB search, Drive, Jellyfin API) → network only
-  if (url.includes('api.themoviedb.org') || url.includes('googleapis.com/drive') ||
-      url.includes('accounts.google.com') || url.includes('/Items?') ||
-      url.includes('/Shows/') || url.includes('/Users/')) {
-    return; // default network behavior
-  }
-
-  // Default: network first
-  e.respondWith(
-    fetch(e.request).catch(() =>
-      caches.match(e.request).then(r => r || new Response('', {status: 503}))
-    )
-  );
-});
-
-// Message from main page: cache specific poster URLs
-self.addEventListener('message', e => {
-  if (e.data?.type === 'CACHE_POSTERS') {
-    const urls = e.data.urls || [];
-    caches.open(POSTER_CACHE).then(cache => {
-      urls.forEach(url => {
-        if (!url) return;
-        cache.match(url).then(cached => {
-          if (!cached) fetch(url).then(r => { if(r.ok) cache.put(url, r); }).catch(()=>{});
-        });
-      });
-    });
-  }
-  if (e.data?.type === 'CLEAR_POSTER_CACHE') {
-    caches.delete(POSTER_CACHE).then(() => {
-      e.source?.postMessage({type: 'POSTER_CACHE_CLEARED'});
-    });
-  }
-  if (e.data?.type === 'GET_CACHE_SIZE') {
-    caches.open(POSTER_CACHE).then(cache =>
-      cache.keys().then(keys => {
-        e.source?.postMessage({type: 'CACHE_SIZE', count: keys.length});
-      })
-    );
-  }
-});
-`;
-
-  const blob = new Blob([swCode], {type:'application/javascript'});
-  const swUrl = URL.createObjectURL(blob);
-  navigator.serviceWorker.register(swUrl, {scope: './'}).then(reg => {
+  navigator.serviceWorker.register('sw.js', {scope: './'}).then(reg => {
     // Auto-update: check for new version periodically
     setInterval(() => reg.update(), 60 * 60 * 1000); // hourly
     // Listen for updates
@@ -9021,7 +8876,7 @@ self.addEventListener('message', e => {
     });
     // Get cache size on load
     setTimeout(() => getCacheSize(), 2000);
-  }).catch(() => {});
+  }).catch(e => console.warn('Service worker:', e));
 
   // Listen for messages from SW
   navigator.serviceWorker.addEventListener('message', e => {
