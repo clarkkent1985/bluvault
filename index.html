@@ -3531,6 +3531,16 @@ a { color: var(--accent); text-decoration: none; }
 // ════════════════════════════════════════
 //  STATE
 // ════════════════════════════════════════
+// Jellyfin image URLs used to carry the API key. Works on raw JSON text, also on JSON nested in backups.
+function stripApiKeys(json) {
+  return json.replace(/([?&])api_key=[^&"\\\s]*(&?)/g, (m, sep, more) => more ? sep : '');
+}
+// Clean what earlier versions stored
+['bluvault_db', 'bluvault_releases', 'bluvault_backups'].forEach(key => {
+  const old = localStorage.getItem(key);
+  if (old && old.includes('api_key=')) localStorage.setItem(key, stripApiKeys(old));
+});
+
 let db = JSON.parse(localStorage.getItem('bluvault_db') || '[]');
 let settings = JSON.parse(localStorage.getItem('bluvault_settings') || '{}');
 let releases = JSON.parse(localStorage.getItem('bluvault_releases') || '[]');
@@ -8438,7 +8448,7 @@ async function driveLoad(silent = false) {
       return;
     }
     const r = await driveFetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`);
-    const data = await r.json();
+    const data = JSON.parse(stripApiKeys(await r.text())); // older files may hold the Jellyfin key
     if (data.db && Array.isArray(data.db)) {
       const useDrive = !silent || data.db.length > db.length;
       mergeReleases(data.releases, useDrive);
@@ -10069,7 +10079,7 @@ async function fetchJellyfinEpisodes(seriesIdx, seasonIdx) {
     sn.episodes = episodes;
     sn.episode_count = episodes.length;
     if (!sn.poster_url && jfSeason.ImageTags?.Primary) {
-      sn.poster_url = `${server}/Items/${jfSeason.Id}/Images/Primary?api_key=${apiKey}&maxHeight=200`;
+      sn.poster_url = `${server}/Items/${jfSeason.Id}/Images/Primary?maxHeight=200`;
     }
     saveDB();
     renderEpisodeList(seriesIdx, seasonIdx);
@@ -10098,7 +10108,7 @@ async function fetchJellyfinSeasons(seriesIdx) {
           episode_count: js.ChildCount || 0,
           disc_count: 0,
           jellyfin_id: js.Id,
-          poster_url: js.ImageTags?.Primary ? `${server}/Items/${js.Id}/Images/Primary?api_key=${apiKey}&maxHeight=200` : null,
+          poster_url: js.ImageTags?.Primary ? `${server}/Items/${js.Id}/Images/Primary?maxHeight=200` : null,
           episodes: [],
           extras: []
         };
@@ -10196,8 +10206,8 @@ async function jellyfinSync() {
           cast_detailed:people.filter(p=>p.Type==='Actor').slice(0,10).map(p=>({name:p.Name,character:p.Role||'',profile:null})),
           genres:jItem.Genres||[], overview:jItem.Overview||'',
           source:'nas', jellyfin_id:jItem.Id, nas_info:nasInfo,
-          poster_url:`${server}/Items/${jItem.Id}/Images/Primary?api_key=${apiKey}&maxHeight=500`,
-          cover_url:`${server}/Items/${jItem.Id}/Images/Backdrop?api_key=${apiKey}`,
+          poster_url:`${server}/Items/${jItem.Id}/Images/Primary?maxHeight=500`,
+          cover_url:`${server}/Items/${jItem.Id}/Images/Backdrop`,
           format: nasInfo?.resolution_label ? (nasInfo.resolution_label+(nasInfo.source_type?' '+nasInfo.source_type:'')) : 'NAS',
           hdr: nasInfo?.hdr_type&&nasInfo.hdr_type!=='SDR' ? ({'HDR10':'HDR 10','Dolby Vision':'Dolby Vision','HLG':'HDR'}[nasInfo.hdr_type]||'HDR') : 'Nem',
           audio_tracks: nasInfo?.audio_parsed||[],
