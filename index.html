@@ -3649,6 +3649,16 @@ function saveReleases() {
   } catch(e) {
     showToast(currentLang==='hu'?'Kiadvány mentési hiba':'Release save error', 'error');
   }
+  driveAutoSave();
+}
+
+// Add releases from a Drive file. Nothing local is dropped; files written before 2027-01 have no releases field.
+function mergeReleases(incoming, incomingWins) {
+  if (!Array.isArray(incoming) || !incoming.length) return;
+  const byId = new Map(releases.map(r => [r.id, r]));
+  incoming.forEach(r => { if (incomingWins || !byId.has(r.id)) byId.set(r.id, r); });
+  releases = [...byId.values()];
+  saveReleases();
 }
 
 // ════════════════════════════════════════
@@ -5803,6 +5813,7 @@ function saveBackup(label) {
     label: label || new Date().toLocaleString(currentLang==='hu'?'hu-HU':'en-US'),
     count: db.length,
     data:  JSON.stringify(db),
+    releases: JSON.stringify(releases),
   };
   backups.unshift(backup);
   if (backups.length > MAX_BACKUPS) backups.splice(MAX_BACKUPS);
@@ -5882,8 +5893,12 @@ function restoreBackup(i) {
     : `Restore this backup?\n"${b.label}"\n${b.count} films${diffLine}\n\nThis will overwrite current data!`)) return;
   saveBackup(currentLang==='hu'?'Auto (visszaállítás előtt)':'Auto (before restore)');
   try {
-    db = JSON.parse(b.data);
+    const oldDb = JSON.parse(b.data);
+    const oldReleases = b.releases ? JSON.parse(b.releases) : releases; // older backups have none
+    db = oldDb;
+    releases = oldReleases;
     saveDB();
+    saveReleases();
     renderGrid();
     showToast(currentLang==='hu'?`✅ Visszaállítva: ${b.count} film`:`✅ Restored: ${b.count} films`,'success');
     renderBackupsList();
@@ -5899,14 +5914,18 @@ function deleteBackup(i) {
   renderBackupsList();
 }
 
-function exportBackupJSON() {
-  const data = {
+function buildExportJSON() {
+  return JSON.stringify({
     exportDate: new Date().toISOString(),
     version: 1,
     count: db.length,
-    db: db,
-  };
-  const blob = new Blob([JSON.stringify(data, null, 2)], {type:'application/json'});
+    db,
+    releases,
+  }, null, 2);
+}
+
+function exportBackupJSON() {
+  const blob = new Blob([buildExportJSON()], {type:'application/json'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `bluvault_backup_${new Date().toISOString().slice(0,10)}.json`;
@@ -8213,7 +8232,7 @@ function exportCSV() {
 }
 
 function exportJSON() {
-  download('bluvault_export.json', JSON.stringify(db, null, 2), 'application/json');
+  download('bluvault_export.json', buildExportJSON(), 'application/json');
   showToast('JSON exportálva!', 'success');
 }
 
@@ -8372,7 +8391,7 @@ async function driveSave() {
   if (!driveToken) { showToast('Először jelentkezz be!', 'error'); return; }
   showToast('Mentés Drive-ra...');
   try {
-    const payload = JSON.stringify({ db, version: Date.now() });
+    const payload = JSON.stringify({ db, releases, version: Date.now() });
     const blob = new Blob([payload], { type: 'application/json' });
     let fid = await driveFindFile();
 
@@ -8421,7 +8440,9 @@ async function driveLoad(silent = false) {
     const r = await driveFetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`);
     const data = await r.json();
     if (data.db && Array.isArray(data.db)) {
-      if (!silent || data.db.length > db.length) {
+      const useDrive = !silent || data.db.length > db.length;
+      mergeReleases(data.releases, useDrive);
+      if (useDrive) {
         db = data.db;
         saveDB();
         renderGrid();
