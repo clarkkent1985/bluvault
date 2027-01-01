@@ -8257,8 +8257,15 @@ async function driveSignIn() {
   driveTokenClient = google.accounts.oauth2.initTokenClient({
     client_id: getGoogleClientId(),
     scope: DRIVE_SCOPES,
+    error_callback: (err) => {
+      if (driveRefreshDone) { driveRefreshDone(); return; }
+      showToast('Bejelentkezési hiba: ' + (err?.type || err), 'error');
+    },
     callback: async (resp) => {
-      if (resp.error) { showToast('Bejelentkezési hiba: ' + resp.error, 'error'); return; }
+      if (resp.error) {
+        if (driveRefreshDone) { driveRefreshDone(); return; }
+        showToast('Bejelentkezési hiba: ' + resp.error, 'error'); return;
+      }
       driveToken = resp.access_token;
       settings.driveToken = driveToken;
       driveTokenExpiry = Date.now() + ((resp.expires_in || 3600) * 1000);
@@ -8268,16 +8275,38 @@ async function driveSignIn() {
       showToast('Google Drive csatlakoztatva!', 'success');
       // Auto-load from Drive on first connect
       await driveLoad(true);
+      driveRefreshDone?.();
     }
   });
   driveTokenClient.requestAccessToken();
 }
 
+// Every Drive call goes through here: an HTTP error must never look like success
+async function driveFetch(url, opts = {}) {
+  const r = await fetch(url, { ...opts, headers: { ...opts.headers, 'Authorization': 'Bearer ' + driveToken } });
+  if (r.ok) return r;
+  if (r.status === 401) {
+    driveTokenExpiry = 0;
+    driveOfferSignIn();
+    throw new Error(currentLang==='hu'?'lejárt a Drive-bejelentkezés, jelentkezz be újra':'Drive sign-in expired, please sign in again');
+  }
+  if (r.status === 404) {
+    // the remembered file is gone: look it up again next time
+    driveFileId = null;
+    delete settings.driveFileId;
+    localStorage.setItem('bluvault_settings', JSON.stringify(settings));
+  }
+  throw new Error('Google Drive HTTP ' + r.status);
+}
+
+// Show the sign-in button next to the connected panel
+function driveOfferSignIn() {
+  document.getElementById('drive-status-area').style.display = '';
+}
+
 async function driveGetUserInfo() {
   try {
-    const r = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
-      headers: { 'Authorization': 'Bearer ' + driveToken }
-    });
+    const r = await driveFetch('https://www.googleapis.com/oauth2/v2/userinfo');
     const u = await r.json();
     settings.driveUserName = u.name || '';
     settings.driveUserEmail = u.email || '';
@@ -8324,22 +8353,19 @@ async function driveEnsureToken() {
   return !!driveToken;
 }
 
+// Returns null only when Drive confirmed there is no file; throws on any error
 async function driveFindFile() {
   if (driveFileId) return driveFileId;
-  try {
-    const r = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=name='${DRIVE_FILE_NAME}'+and+trashed=false&fields=files(id,name,modifiedTime)`,
-      { headers: { 'Authorization': 'Bearer ' + driveToken } }
-    );
-    const d = await r.json();
-    if (d.files && d.files.length > 0) {
-      driveFileId = d.files[0].id;
-      settings.driveFileId = driveFileId;
-      localStorage.setItem('bluvault_settings', JSON.stringify(settings));
-      return driveFileId;
-    }
-  } catch(e) {}
-  return null;
+  const r = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files?q=name='${DRIVE_FILE_NAME}'+and+trashed=false&fields=files(id,name,modifiedTime)`
+  );
+  const d = await r.json();
+  if (!Array.isArray(d.files)) throw new Error(currentLang==='hu'?'hibás Drive-válasz':'invalid Drive response');
+  if (!d.files.length) return null;
+  driveFileId = d.files[0].id;
+  settings.driveFileId = driveFileId;
+  localStorage.setItem('bluvault_settings', JSON.stringify(settings));
+  return driveFileId;
 }
 
 async function driveSave() {
@@ -8352,9 +8378,9 @@ async function driveSave() {
 
     if (fid) {
       // Update existing file
-      await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fid}?uploadType=media`, {
+      await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${fid}?uploadType=media`, {
         method: 'PATCH',
-        headers: { 'Authorization': 'Bearer ' + driveToken, 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: payload
       });
     } else {
@@ -8363,12 +8389,12 @@ async function driveSave() {
       const form = new FormData();
       form.append('metadata', meta);
       form.append('file', blob);
-      const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+      const r = await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer ' + driveToken },
         body: form
       });
       const d = await r.json();
+      if (!d.id) throw new Error(currentLang==='hu'?'hibás Drive-válasz':'invalid Drive response');
       driveFileId = d.id;
       settings.driveFileId = driveFileId;
     }
@@ -8392,9 +8418,7 @@ async function driveLoad(silent = false) {
       await driveSave();
       return;
     }
-    const r = await fetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`, {
-      headers: { 'Authorization': 'Bearer ' + driveToken }
-    });
+    const r = await driveFetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`);
     const data = await r.json();
     if (data.db && Array.isArray(data.db)) {
       if (!silent || data.db.length > db.length) {
@@ -8406,9 +8430,12 @@ async function driveLoad(silent = false) {
         document.getElementById('drive-last-sync').textContent = 'Utolsó szinkron: ' + new Date().toLocaleString('hu');
         if (!silent) showToast(`${db.length} film betöltve Drive-ról! ✅`, 'success');
       }
+    } else {
+      throw new Error(currentLang==='hu'?'a Drive-fájl formátuma hibás':'the Drive file has an invalid format');
     }
   } catch(e) {
-    if (!silent) showToast('Betöltési hiba: ' + e.message, 'error');
+    // silent only hides the progress messages, never an error
+    showToast('Betöltési hiba: ' + e.message, 'error');
   }
 }
 
@@ -8420,24 +8447,31 @@ function driveAutoSave() {
   if (!driveToken) return;
   clearTimeout(driveSaveTimer);
   driveSaveTimer = setTimeout(async () => {
-    await ensureDriveToken();
+    if (!(await ensureDriveToken())) {
+      driveOfferSignIn();
+      showToast(currentLang==='hu'?'A Drive-mentés elmaradt: lejárt a bejelentkezés, jelentkezz be újra':'Not saved to Drive: sign-in expired, please sign in again', 'error');
+      return;
+    }
     driveSave();
   }, 10000);
 }
 
+let driveRefreshDone = null;    // set while a token refresh is running
+let driveRefreshPromise = null;
+
+// Resolves to true only if the token is usable. Only the sign-in callback moves driveTokenExpiry.
 async function ensureDriveToken() {
   // Token expires after ~1 hour. Refresh if within 5 min of expiry
-  if (driveToken && Date.now() < driveTokenExpiry - 300000) return;
-  return new Promise(resolve => {
-    if (!driveTokenClient) { resolve(); return; }
-    driveTokenClient.requestAccessToken({prompt: ''});
-    // The callback in initTokenClient sets driveToken
-    // We give it 3 seconds to complete silently
-    setTimeout(() => {
-      driveTokenExpiry = Date.now() + 3600000; // 1 hour
-      resolve();
-    }, 3000);
-  });
+  if (driveToken && Date.now() < driveTokenExpiry - 300000) return true;
+  if (!driveRefreshPromise && driveTokenClient) {
+    driveRefreshPromise = new Promise(resolve => {
+      driveRefreshDone = resolve;
+      setTimeout(resolve, 10000);
+      driveTokenClient.requestAccessToken({prompt: ''});
+    }).finally(() => { driveRefreshDone = null; driveRefreshPromise = null; });
+  }
+  await driveRefreshPromise;
+  return !!driveToken && Date.now() < driveTokenExpiry;
 }
 
 // Drive auto-save hook (patched into existing saveDB via driveAutoSave call)
