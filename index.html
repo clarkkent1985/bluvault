@@ -3531,6 +3531,16 @@ a { color: var(--accent); text-decoration: none; }
 // ════════════════════════════════════════
 //  STATE
 // ════════════════════════════════════════
+// Jellyfin image URLs used to carry the API key. Works on raw JSON text, also on JSON nested in backups.
+function stripApiKeys(json) {
+  return json.replace(/([?&])api_key=[^&"\\\s]*(&?)/g, (m, sep, more) => more ? sep : '');
+}
+// Clean what earlier versions stored
+['bluvault_db', 'bluvault_releases', 'bluvault_backups'].forEach(key => {
+  const old = localStorage.getItem(key);
+  if (old && old.includes('api_key=')) localStorage.setItem(key, stripApiKeys(old));
+});
+
 let db = JSON.parse(localStorage.getItem('bluvault_db') || '[]');
 let settings = JSON.parse(localStorage.getItem('bluvault_settings') || '{}');
 let releases = JSON.parse(localStorage.getItem('bluvault_releases') || '[]');
@@ -3649,6 +3659,16 @@ function saveReleases() {
   } catch(e) {
     showToast(currentLang==='hu'?'Kiadvány mentési hiba':'Release save error', 'error');
   }
+  driveAutoSave();
+}
+
+// Add releases from a Drive file. Nothing local is dropped; files written before 2027-01 have no releases field.
+function mergeReleases(incoming, incomingWins) {
+  if (!Array.isArray(incoming) || !incoming.length) return;
+  const byId = new Map(releases.map(r => [r.id, r]));
+  incoming.forEach(r => { if (incomingWins || !byId.has(r.id)) byId.set(r.id, r); });
+  releases = [...byId.values()];
+  saveReleases();
 }
 
 // ════════════════════════════════════════
@@ -4613,7 +4633,8 @@ const EANDecoder = (() => {
     for(let x=1;x<w;x++){if(bin[x]===cur)cnt++;else{runs.push({v:cur,n:cnt});cur=bin[x];cnt=1;}}
     runs.push({v:cur,n:cnt});
 
-    for(let i=0;i<runs.length-80;i++){
+    // a full EAN-13 is 59 runs (3+24+5+24+3)
+    for(let i=0;i<runs.length-58;i++){
       if(runs[i].v!==1||runs[i+1].v!==0||runs[i+2].v!==1)continue;
       const u=(runs[i].n+runs[i+1].n+runs[i+2].n)/3;
       if(u<0.5)continue;
@@ -5230,6 +5251,8 @@ function saveForm() {
   const idx = idxVal !== '' ? parseInt(idxVal) : null;
 
   const item = {
+    // start from the stored item, so fields without a form input survive
+    ...(idx !== null ? db[idx] : {}),
     id: idx !== null ? (db[idx].id || ('item_' + Date.now())) : ('item_' + Date.now()),
     type: document.getElementById('f-type').value,
     title_hu: document.getElementById('f-title-hu').value.trim(),
@@ -5264,8 +5287,8 @@ function saveForm() {
     cast_detailed: idx !== null ? (db[idx].cast_detailed || []) : [],
     genres: idx !== null ? (db[idx].genres || []) : [],
     source: document.getElementById('f-source').value || (idx !== null ? (db[idx].source || 'disc') : 'disc'),
-    slipcover: document.getElementById('f-slipcover').value === 'true',
-    memorabilia: document.getElementById('f-memorabilia').value === 'true',
+    slipcover: document.getElementById('f-slipcover').value === 'Igen',
+    memorabilia: document.getElementById('f-memorabilia').value === 'Igen',
     purchase_price: document.getElementById('f-purchase-price').value.trim() || (idx !== null ? (db[idx].purchase_price || '') : ''),
     retailer: document.getElementById('f-retailer').value.trim() || (idx !== null ? (db[idx].retailer || '') : ''),
     disc_composition: document.getElementById('f-disc-composition').value.trim() || (idx !== null ? (db[idx].disc_composition || '') : ''),
@@ -5801,6 +5824,7 @@ function saveBackup(label) {
     label: label || new Date().toLocaleString(currentLang==='hu'?'hu-HU':'en-US'),
     count: db.length,
     data:  JSON.stringify(db),
+    releases: JSON.stringify(releases),
   };
   backups.unshift(backup);
   if (backups.length > MAX_BACKUPS) backups.splice(MAX_BACKUPS);
@@ -5880,8 +5904,12 @@ function restoreBackup(i) {
     : `Restore this backup?\n"${b.label}"\n${b.count} films${diffLine}\n\nThis will overwrite current data!`)) return;
   saveBackup(currentLang==='hu'?'Auto (visszaállítás előtt)':'Auto (before restore)');
   try {
-    db = JSON.parse(b.data);
+    const oldDb = JSON.parse(b.data);
+    const oldReleases = b.releases ? JSON.parse(b.releases) : releases; // older backups have none
+    db = oldDb;
+    releases = oldReleases;
     saveDB();
+    saveReleases();
     renderGrid();
     showToast(currentLang==='hu'?`✅ Visszaállítva: ${b.count} film`:`✅ Restored: ${b.count} films`,'success');
     renderBackupsList();
@@ -5897,14 +5925,18 @@ function deleteBackup(i) {
   renderBackupsList();
 }
 
-function exportBackupJSON() {
-  const data = {
+function buildExportJSON() {
+  return JSON.stringify({
     exportDate: new Date().toISOString(),
     version: 1,
     count: db.length,
-    db: db,
-  };
-  const blob = new Blob([JSON.stringify(data, null, 2)], {type:'application/json'});
+    db,
+    releases,
+  }, null, 2);
+}
+
+function exportBackupJSON() {
+  const blob = new Blob([buildExportJSON()], {type:'application/json'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `bluvault_backup_${new Date().toISOString().slice(0,10)}.json`;
@@ -8211,7 +8243,7 @@ function exportCSV() {
 }
 
 function exportJSON() {
-  download('bluvault_export.json', JSON.stringify(db, null, 2), 'application/json');
+  download('bluvault_export.json', buildExportJSON(), 'application/json');
   showToast('JSON exportálva!', 'success');
 }
 
@@ -8255,8 +8287,15 @@ async function driveSignIn() {
   driveTokenClient = google.accounts.oauth2.initTokenClient({
     client_id: getGoogleClientId(),
     scope: DRIVE_SCOPES,
+    error_callback: (err) => {
+      if (driveRefreshDone) { driveRefreshDone(); return; }
+      showToast('Bejelentkezési hiba: ' + (err?.type || err), 'error');
+    },
     callback: async (resp) => {
-      if (resp.error) { showToast('Bejelentkezési hiba: ' + resp.error, 'error'); return; }
+      if (resp.error) {
+        if (driveRefreshDone) { driveRefreshDone(); return; }
+        showToast('Bejelentkezési hiba: ' + resp.error, 'error'); return;
+      }
       driveToken = resp.access_token;
       settings.driveToken = driveToken;
       driveTokenExpiry = Date.now() + ((resp.expires_in || 3600) * 1000);
@@ -8266,16 +8305,38 @@ async function driveSignIn() {
       showToast('Google Drive csatlakoztatva!', 'success');
       // Auto-load from Drive on first connect
       await driveLoad(true);
+      driveRefreshDone?.();
     }
   });
   driveTokenClient.requestAccessToken();
 }
 
+// Every Drive call goes through here: an HTTP error must never look like success
+async function driveFetch(url, opts = {}) {
+  const r = await fetch(url, { ...opts, headers: { ...opts.headers, 'Authorization': 'Bearer ' + driveToken } });
+  if (r.ok) return r;
+  if (r.status === 401) {
+    driveTokenExpiry = 0;
+    driveOfferSignIn();
+    throw new Error(currentLang==='hu'?'lejárt a Drive-bejelentkezés, jelentkezz be újra':'Drive sign-in expired, please sign in again');
+  }
+  if (r.status === 404) {
+    // the remembered file is gone: look it up again next time
+    driveFileId = null;
+    delete settings.driveFileId;
+    localStorage.setItem('bluvault_settings', JSON.stringify(settings));
+  }
+  throw new Error('Google Drive HTTP ' + r.status);
+}
+
+// Show the sign-in button next to the connected panel
+function driveOfferSignIn() {
+  document.getElementById('drive-status-area').style.display = '';
+}
+
 async function driveGetUserInfo() {
   try {
-    const r = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
-      headers: { 'Authorization': 'Bearer ' + driveToken }
-    });
+    const r = await driveFetch('https://www.googleapis.com/oauth2/v2/userinfo');
     const u = await r.json();
     settings.driveUserName = u.name || '';
     settings.driveUserEmail = u.email || '';
@@ -8322,37 +8383,34 @@ async function driveEnsureToken() {
   return !!driveToken;
 }
 
+// Returns null only when Drive confirmed there is no file; throws on any error
 async function driveFindFile() {
   if (driveFileId) return driveFileId;
-  try {
-    const r = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=name='${DRIVE_FILE_NAME}'+and+trashed=false&fields=files(id,name,modifiedTime)`,
-      { headers: { 'Authorization': 'Bearer ' + driveToken } }
-    );
-    const d = await r.json();
-    if (d.files && d.files.length > 0) {
-      driveFileId = d.files[0].id;
-      settings.driveFileId = driveFileId;
-      localStorage.setItem('bluvault_settings', JSON.stringify(settings));
-      return driveFileId;
-    }
-  } catch(e) {}
-  return null;
+  const r = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files?q=name='${DRIVE_FILE_NAME}'+and+trashed=false&fields=files(id,name,modifiedTime)`
+  );
+  const d = await r.json();
+  if (!Array.isArray(d.files)) throw new Error(currentLang==='hu'?'hibás Drive-válasz':'invalid Drive response');
+  if (!d.files.length) return null;
+  driveFileId = d.files[0].id;
+  settings.driveFileId = driveFileId;
+  localStorage.setItem('bluvault_settings', JSON.stringify(settings));
+  return driveFileId;
 }
 
 async function driveSave() {
   if (!driveToken) { showToast('Először jelentkezz be!', 'error'); return; }
   showToast('Mentés Drive-ra...');
   try {
-    const payload = JSON.stringify({ db, version: Date.now() });
+    const payload = JSON.stringify({ db, releases, version: Date.now() });
     const blob = new Blob([payload], { type: 'application/json' });
     let fid = await driveFindFile();
 
     if (fid) {
       // Update existing file
-      await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fid}?uploadType=media`, {
+      await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${fid}?uploadType=media`, {
         method: 'PATCH',
-        headers: { 'Authorization': 'Bearer ' + driveToken, 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: payload
       });
     } else {
@@ -8361,12 +8419,12 @@ async function driveSave() {
       const form = new FormData();
       form.append('metadata', meta);
       form.append('file', blob);
-      const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+      const r = await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer ' + driveToken },
         body: form
       });
       const d = await r.json();
+      if (!d.id) throw new Error(currentLang==='hu'?'hibás Drive-válasz':'invalid Drive response');
       driveFileId = d.id;
       settings.driveFileId = driveFileId;
     }
@@ -8390,12 +8448,12 @@ async function driveLoad(silent = false) {
       await driveSave();
       return;
     }
-    const r = await fetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`, {
-      headers: { 'Authorization': 'Bearer ' + driveToken }
-    });
-    const data = await r.json();
+    const r = await driveFetch(`https://www.googleapis.com/drive/v3/files/${fid}?alt=media`);
+    const data = JSON.parse(stripApiKeys(await r.text())); // older files may hold the Jellyfin key
     if (data.db && Array.isArray(data.db)) {
-      if (!silent || data.db.length > db.length) {
+      const useDrive = !silent || data.db.length > db.length;
+      mergeReleases(data.releases, useDrive);
+      if (useDrive) {
         db = data.db;
         saveDB();
         renderGrid();
@@ -8404,9 +8462,12 @@ async function driveLoad(silent = false) {
         document.getElementById('drive-last-sync').textContent = 'Utolsó szinkron: ' + new Date().toLocaleString('hu');
         if (!silent) showToast(`${db.length} film betöltve Drive-ról! ✅`, 'success');
       }
+    } else {
+      throw new Error(currentLang==='hu'?'a Drive-fájl formátuma hibás':'the Drive file has an invalid format');
     }
   } catch(e) {
-    if (!silent) showToast('Betöltési hiba: ' + e.message, 'error');
+    // silent only hides the progress messages, never an error
+    showToast('Betöltési hiba: ' + e.message, 'error');
   }
 }
 
@@ -8418,24 +8479,31 @@ function driveAutoSave() {
   if (!driveToken) return;
   clearTimeout(driveSaveTimer);
   driveSaveTimer = setTimeout(async () => {
-    await ensureDriveToken();
+    if (!(await ensureDriveToken())) {
+      driveOfferSignIn();
+      showToast(currentLang==='hu'?'A Drive-mentés elmaradt: lejárt a bejelentkezés, jelentkezz be újra':'Not saved to Drive: sign-in expired, please sign in again', 'error');
+      return;
+    }
     driveSave();
   }, 10000);
 }
 
+let driveRefreshDone = null;    // set while a token refresh is running
+let driveRefreshPromise = null;
+
+// Resolves to true only if the token is usable. Only the sign-in callback moves driveTokenExpiry.
 async function ensureDriveToken() {
   // Token expires after ~1 hour. Refresh if within 5 min of expiry
-  if (driveToken && Date.now() < driveTokenExpiry - 300000) return;
-  return new Promise(resolve => {
-    if (!driveTokenClient) { resolve(); return; }
-    driveTokenClient.requestAccessToken({prompt: ''});
-    // The callback in initTokenClient sets driveToken
-    // We give it 3 seconds to complete silently
-    setTimeout(() => {
-      driveTokenExpiry = Date.now() + 3600000; // 1 hour
-      resolve();
-    }, 3000);
-  });
+  if (driveToken && Date.now() < driveTokenExpiry - 300000) return true;
+  if (!driveRefreshPromise && driveTokenClient) {
+    driveRefreshPromise = new Promise(resolve => {
+      driveRefreshDone = resolve;
+      setTimeout(resolve, 10000);
+      driveTokenClient.requestAccessToken({prompt: ''});
+    }).finally(() => { driveRefreshDone = null; driveRefreshPromise = null; });
+  }
+  await driveRefreshPromise;
+  return !!driveToken && Date.now() < driveTokenExpiry;
 }
 
 // Drive auto-save hook (patched into existing saveDB via driveAutoSave call)
@@ -8793,153 +8861,8 @@ function initOfflineDetection() {
 })();
 
 // Service Worker
-const SW_VERSION = 'bluvault-v5';
-const POSTER_CACHE = 'bluvault-posters-v1';
-const SHELL_CACHE  = 'bluvault-shell-v4';
-
 if ('serviceWorker' in navigator) {
-  const swCode = `
-const SW_VERSION  = '${SW_VERSION}';
-const POSTER_CACHE = '${POSTER_CACHE}';
-const SHELL_CACHE  = '${SHELL_CACHE}';
-
-// Install: cache the app shell (this page itself)
-self.addEventListener('install', e => {
-  e.waitUntil(
-    caches.open(SHELL_CACHE).then(c =>
-      c.add(new Request(self.location.href.replace(/\\/sw.*$/, ''), {cache: 'reload'}))
-    ).catch(() => {})
-  );
-  self.skipWaiting();
-});
-
-// Activate: clean old shell caches (keep poster cache!)
-self.addEventListener('activate', e => {
-  e.waitUntil(
-    caches.keys().then(keys =>
-      Promise.all(keys.filter(k =>
-        k.startsWith('bluvault-shell-') && k !== SHELL_CACHE
-      ).map(k => caches.delete(k)))
-    ).then(() => self.clients.claim())
-  );
-});
-
-// Fetch strategy:
-// - TMDB images → Poster cache (cache-first, persistent)
-// - App shell (this page) → Stale-while-revalidate
-// - Everything else → Network-first with cache fallback
-self.addEventListener('fetch', e => {
-  const url = e.request.url;
-
-  // TMDB poster images → cache-first, persistent
-  if (url.includes('image.tmdb.org') || url.includes('tmdb.org/t/p')) {
-    e.respondWith(
-      caches.open(POSTER_CACHE).then(cache =>
-        cache.match(e.request).then(cached => {
-          if (cached) return cached;
-          return fetch(e.request).then(resp => {
-            if (resp && resp.status === 200) {
-              cache.put(e.request, resp.clone());
-            }
-            return resp;
-          }).catch(() => cached || new Response('', {status: 404}));
-        })
-      )
-    );
-    return;
-  }
-
-  // Jellyfin images (NAS poszterek) → cache-first is
-  if (url.includes('/Items/') && url.includes('/Images/')) {
-    e.respondWith(
-      caches.open(POSTER_CACHE).then(cache =>
-        cache.match(e.request).then(cached => {
-          if (cached) return cached;
-          return fetch(e.request).then(resp => {
-            if (resp && resp.status === 200) cache.put(e.request, resp.clone());
-            return resp;
-          }).catch(() => cached || new Response('', {status: 503}));
-        })
-      )
-    );
-    return;
-  }
-
-  // App shell → stale-while-revalidate
-  if (e.request.mode === 'navigate' || url.endsWith('.html')) {
-    e.respondWith(
-      caches.open(SHELL_CACHE).then(cache =>
-        cache.match(e.request).then(cached => {
-          const networkFetch = fetch(e.request).then(resp => {
-            if (resp && resp.status === 200) cache.put(e.request, resp.clone());
-            return resp;
-          }).catch(() => null);
-          return cached || networkFetch;
-        })
-      )
-    );
-    return;
-  }
-
-  // Fonts & external assets → cache-first
-  if (url.includes('fonts.googleapis.com') || url.includes('fonts.gstatic.com')) {
-    e.respondWith(
-      caches.open(SHELL_CACHE).then(cache =>
-        cache.match(e.request).then(cached => cached || fetch(e.request).then(resp => {
-          if (resp && resp.status === 200) cache.put(e.request, resp.clone());
-          return resp;
-        }))
-      )
-    );
-    return;
-  }
-
-  // API calls (TMDB search, Drive, Jellyfin API) → network only
-  if (url.includes('api.themoviedb.org') || url.includes('googleapis.com/drive') ||
-      url.includes('accounts.google.com') || url.includes('/Items?') ||
-      url.includes('/Shows/') || url.includes('/Users/')) {
-    return; // default network behavior
-  }
-
-  // Default: network first
-  e.respondWith(
-    fetch(e.request).catch(() =>
-      caches.match(e.request).then(r => r || new Response('', {status: 503}))
-    )
-  );
-});
-
-// Message from main page: cache specific poster URLs
-self.addEventListener('message', e => {
-  if (e.data?.type === 'CACHE_POSTERS') {
-    const urls = e.data.urls || [];
-    caches.open(POSTER_CACHE).then(cache => {
-      urls.forEach(url => {
-        if (!url) return;
-        cache.match(url).then(cached => {
-          if (!cached) fetch(url).then(r => { if(r.ok) cache.put(url, r); }).catch(()=>{});
-        });
-      });
-    });
-  }
-  if (e.data?.type === 'CLEAR_POSTER_CACHE') {
-    caches.delete(POSTER_CACHE).then(() => {
-      e.source?.postMessage({type: 'POSTER_CACHE_CLEARED'});
-    });
-  }
-  if (e.data?.type === 'GET_CACHE_SIZE') {
-    caches.open(POSTER_CACHE).then(cache =>
-      cache.keys().then(keys => {
-        e.source?.postMessage({type: 'CACHE_SIZE', count: keys.length});
-      })
-    );
-  }
-});
-`;
-
-  const blob = new Blob([swCode], {type:'application/javascript'});
-  const swUrl = URL.createObjectURL(blob);
-  navigator.serviceWorker.register(swUrl, {scope: './'}).then(reg => {
+  navigator.serviceWorker.register('sw.js', {scope: './'}).then(reg => {
     // Auto-update: check for new version periodically
     setInterval(() => reg.update(), 60 * 60 * 1000); // hourly
     // Listen for updates
@@ -8953,7 +8876,7 @@ self.addEventListener('message', e => {
     });
     // Get cache size on load
     setTimeout(() => getCacheSize(), 2000);
-  }).catch(() => {});
+  }).catch(e => console.warn('Service worker:', e));
 
   // Listen for messages from SW
   navigator.serviceWorker.addEventListener('message', e => {
@@ -10012,7 +9935,7 @@ async function fetchJellyfinEpisodes(seriesIdx, seasonIdx) {
     sn.episodes = episodes;
     sn.episode_count = episodes.length;
     if (!sn.poster_url && jfSeason.ImageTags?.Primary) {
-      sn.poster_url = `${server}/Items/${jfSeason.Id}/Images/Primary?api_key=${apiKey}&maxHeight=200`;
+      sn.poster_url = `${server}/Items/${jfSeason.Id}/Images/Primary?maxHeight=200`;
     }
     saveDB();
     renderEpisodeList(seriesIdx, seasonIdx);
@@ -10041,7 +9964,7 @@ async function fetchJellyfinSeasons(seriesIdx) {
           episode_count: js.ChildCount || 0,
           disc_count: 0,
           jellyfin_id: js.Id,
-          poster_url: js.ImageTags?.Primary ? `${server}/Items/${js.Id}/Images/Primary?api_key=${apiKey}&maxHeight=200` : null,
+          poster_url: js.ImageTags?.Primary ? `${server}/Items/${js.Id}/Images/Primary?maxHeight=200` : null,
           episodes: [],
           extras: []
         };
@@ -10139,8 +10062,8 @@ async function jellyfinSync() {
           cast_detailed:people.filter(p=>p.Type==='Actor').slice(0,10).map(p=>({name:p.Name,character:p.Role||'',profile:null})),
           genres:jItem.Genres||[], overview:jItem.Overview||'',
           source:'nas', jellyfin_id:jItem.Id, nas_info:nasInfo,
-          poster_url:`${server}/Items/${jItem.Id}/Images/Primary?api_key=${apiKey}&maxHeight=500`,
-          cover_url:`${server}/Items/${jItem.Id}/Images/Backdrop?api_key=${apiKey}`,
+          poster_url:`${server}/Items/${jItem.Id}/Images/Primary?maxHeight=500`,
+          cover_url:`${server}/Items/${jItem.Id}/Images/Backdrop`,
           format: nasInfo?.resolution_label ? (nasInfo.resolution_label+(nasInfo.source_type?' '+nasInfo.source_type:'')) : 'NAS',
           hdr: nasInfo?.hdr_type&&nasInfo.hdr_type!=='SDR' ? ({'HDR10':'HDR 10','Dolby Vision':'Dolby Vision','HLG':'HDR'}[nasInfo.hdr_type]||'HDR') : 'Nem',
           audio_tracks: nasInfo?.audio_parsed||[],
