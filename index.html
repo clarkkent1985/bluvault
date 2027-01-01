@@ -5230,6 +5230,8 @@ function saveForm() {
   const idx = idxVal !== '' ? parseInt(idxVal) : null;
 
   const item = {
+    // start from the stored item, so fields without a form input survive
+    ...(idx !== null ? db[idx] : {}),
     id: idx !== null ? (db[idx].id || ('item_' + Date.now())) : ('item_' + Date.now()),
     type: document.getElementById('f-type').value,
     title_hu: document.getElementById('f-title-hu').value.trim(),
